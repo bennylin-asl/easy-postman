@@ -1,5 +1,6 @@
 package com.laker.postman.service.update;
 
+import com.laker.postman.platform.update.asset.UpdateAsset;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
 import okhttp3.mockwebserver.SocketPolicy;
@@ -8,9 +9,12 @@ import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.Comparator;
+import java.util.HexFormat;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -295,6 +299,86 @@ public class UpdateDownloaderTest {
         downloader.discardDownloadedInstaller(installer.toFile());
 
         assertFalse(Files.exists(installer));
+    }
+
+    @Test
+    public void shouldAcceptDownloadMatchingTheExpectedSha256() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setBody("installer"));
+            RecordingCallback callback = new RecordingCallback();
+
+            File downloaded = downloader.downloadAsync(
+                    server.url("/EasyPostman.dmg").toString(), sha256("installer"), () -> null, callback)
+                    .get(10, TimeUnit.SECONDS);
+
+            assertNotNull(downloaded);
+            assertEquals(Files.readString(downloaded.toPath()), "installer");
+            callback.assertTerminal(1, 0, 0);
+        }
+    }
+
+    @Test
+    public void shouldUseFallbackWithoutRetryingWhenPrimaryDoesNotMatchTheExpectedSha256() throws Exception {
+        try (MockWebServer primary = new MockWebServer(); MockWebServer fallback = new MockWebServer()) {
+            primary.enqueue(new MockResponse().setBody("tampered"));
+            fallback.enqueue(new MockResponse().setBody("installer"));
+            RecordingCallback callback = new RecordingCallback();
+
+            File downloaded = downloader.downloadAsync(
+                    primary.url("/EasyPostman.dmg").toString(),
+                    sha256("installer"),
+                    () -> fallback.url("/EasyPostman.dmg").toString(),
+                    callback).get(10, TimeUnit.SECONDS);
+
+            assertNotNull(downloaded);
+            assertEquals(Files.readString(downloaded.toPath()), "installer");
+            assertEquals(primary.getRequestCount(), 1);
+            assertEquals(fallback.getRequestCount(), 1);
+            callback.assertTerminal(1, 0, 0);
+        }
+    }
+
+    @Test
+    public void shouldRejectDownloadNotMatchingTheExpectedSha256AndRemoveIt() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(new MockResponse().setBody("tampered"));
+            RecordingCallback callback = new RecordingCallback();
+
+            File downloaded = downloader.downloadAsync(
+                    server.url("/EasyPostman.dmg").toString(), sha256("installer"), () -> null, callback)
+                    .get(10, TimeUnit.SECONDS);
+
+            assertNull(downloaded);
+            assertEquals(server.getRequestCount(), 1);
+            callback.assertTerminal(0, 1, 0);
+            assertDirectoryEventuallyEmpty();
+        }
+    }
+
+    @Test
+    public void shouldRejectFallbackNotMatchingItsOwnSha256WhenPrimaryHasNoDigest() throws Exception {
+        try (MockWebServer primary = new MockWebServer(); MockWebServer fallback = new MockWebServer()) {
+            primary.enqueue(new MockResponse().setResponseCode(404));
+            fallback.enqueue(new MockResponse().setBody("tampered"));
+            RecordingCallback callback = new RecordingCallback();
+            String expectedSha256 = sha256("installer");
+
+            File downloaded = downloader.downloadAssetAsync(
+                    new UpdateAsset(primary.url("/EasyPostman.dmg").toString(), null),
+                    () -> new UpdateAsset(fallback.url("/EasyPostman.dmg").toString(), expectedSha256),
+                    callback).get(10, TimeUnit.SECONDS);
+
+            assertNull(downloaded);
+            assertEquals(primary.getRequestCount(), 1);
+            assertEquals(fallback.getRequestCount(), 1);
+            callback.assertTerminal(0, 1, 0);
+            assertDirectoryEventuallyEmpty();
+        }
+    }
+
+    private static String sha256(String content) throws Exception {
+        byte[] hash = MessageDigest.getInstance("SHA-256").digest(content.getBytes(StandardCharsets.UTF_8));
+        return HexFormat.of().formatHex(hash);
     }
 
     private void assertDirectoryEventuallyEmpty() throws Exception {
